@@ -32,6 +32,13 @@ func defaultOutput() -> AudioObjectID {
     return id
 }
 var macSetAt = 0.0
+// 靜音鍵：系統輸出的 mute。tap 在音量與靜音之前取音，所以 Mac 靜音時 HomePod 照樣有聲音，要另外跟著歸零
+var macMuteAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+var macMuted: Bool {
+    var v = UInt32(0), size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(defaultOutput(), &macMuteAddress, 0, nil, &size, &v) == noErr && v != 0
+}
 var macVolume: Float {
     get {
         var v = Float32(0), size = UInt32(MemoryLayout<Float32>.size)
@@ -180,8 +187,10 @@ final class App: NSObject, NSApplicationDelegate {
     var lastMac: Float = macVolume
     var watchedOutput = AudioObjectID(0)
     lazy var volumeListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.macVolumeChanged() }
+    lazy var muteListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.writeVolumes() }
     var linkPair: Bool { settings.linkPair }
     var presetObserver: Any?
+    var keysObserver: Any?
     let settingsItem = NSMenuItem(title: "", action: #selector(openSettings), keyEquivalent: ",")
     let updateItem = NSMenuItem(title: "", action: #selector(openUpdatePage), keyEquivalent: "")
     let settings = SettingsModel()
@@ -215,6 +224,10 @@ final class App: NSObject, NSApplicationDelegate {
         // a saved or deleted preset adds or removes a chip, which can change the panel's height
         presetObserver = settings.$userEqPresets.sink { [weak self] _ in
             DispatchQueue.main.async { self?.eqItem.fit() }
+        }
+        // 音量鍵開關切換時，靜音中的 0 要跟著套用或撤掉（@Published 在值改之前通知，所以下一輪再寫）
+        keysObserver = settings.$keysControlAll.dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.writeVolumes() }
         }
         watchMacVolume()
         menu.delegate = self
@@ -295,6 +308,8 @@ final class App: NSObject, NSApplicationDelegate {
                 }
                 self.actual = now
                 self.lastStatus = lines
+                let playingPair = now.filter { $0 != "Mac" }.sorted()
+                if playingPair.count == 2 { UserDefaults.standard.set(playingPair, forKey: "stereoPair") }
                 self.syncRows()
                 if lines.first == "missing" { self.offerInstallOnce() }
                 self.render(lines)
@@ -336,8 +351,11 @@ final class App: NSObject, NSApplicationDelegate {
         let missing = first == "missing" || first == "noservice"
         let shown = pending?.want ?? actual
         let streaming = shown.contains { $0 != "Mac" }
-        item.button?.image = streaming ? Self.iconPlaying : Self.iconIdle
+        // 安靜太久，服務先斷開了喇叭（燈熄），有聲音會自己連回：選擇照舊，只是標題與圖示不同
+        let sleeping = streaming && pending == nil && (lines.dropFirst().first ?? "").contains("idle: sleeping")
+        item.button?.image = streaming && !sleeping ? Self.iconPlaying : Self.iconIdle
         header.title = pending != nil ? t("Output · switching…", "輸出 · 切換中…")
+            : sleeping ? t("Output · standing by (no sound)", "輸出 · 待機中（沒有聲音，燈已熄）")
             : streaming ? t("Output · \(readBuffer()) ms buffer", "輸出 · 緩衝 \(readBuffer()) ms")
             : speakers.isEmpty ? t("Output · looking for speakers…", "輸出 · 正在尋找喇叭…") : t("Output", "輸出")
         let helper = helperState(first)
@@ -440,10 +458,22 @@ final class App: NSObject, NSApplicationDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
+    /// 上次一起播的兩台（UserDefaults）；沒記過、而且剛好找到兩台時就當它們是一組
+    var savedPair: [String] {
+        let p = UserDefaults.standard.stringArray(forKey: "stereoPair") ?? []
+        if p.count == 2, p.allSatisfy({ id in speakers.contains { $0.id == id } }) { return p }
+        return speakers.count == 2 ? speakers.map(\.id).sorted() : []
+    }
+
     func toggleDevice(_ d: String) {
         var want = pending?.want ?? actual
-        if want.contains(d) { want.remove(d) } else { want.insert(d) }
-        if want.isEmpty { render(lastStatus); return }  // like Music: at least one output stays selected
+        // 左右聲道那組一次點一下就好：點其中一台，兩台一起選或一起取消。按住 Option 點只動這一台
+        let pair = savedPair
+        let together = d != "Mac" && pair.contains(d) && !NSEvent.modifierFlags.contains(.option)
+        let group: Set<String> = together ? Set(pair) : [d]
+        if want.contains(d) { want.subtract(group) } else { want.formUnion(group) }
+        if want.isEmpty { want = ["Mac"] }  // the pair was the only output: sound goes back to the Mac
+        if want == (pending?.want ?? actual) { render(lastStatus); return }  // like Music: at least one output stays selected
         // Stereo means two speakers at most (left and right); a third would have nowhere to go
         if want.filter({ $0 != "Mac" }).count > 2 { NSSound.beep(); render(lastStatus); return }
         // No speaker left = the service stops and sound goes back to the Mac by itself
@@ -495,8 +525,10 @@ final class App: NSObject, NSApplicationDelegate {
         masterRow.slider.doubleValue = masterLevel()
     }
 
-    func writeVolumes() {
-        let text = homeVolume.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+    /// Mac 靜音、而且音量鍵控制全部喇叭時，送給服務的音量全是 0；記住的音量（滑桿）不動，取消靜音就照原值寫回
+    func writeVolumes(honorMute: Bool = true) {
+        let mute = honorMute && keysControlAll && macMuted
+        let text = homeVolume.sorted { $0.key < $1.key }.map { "\($0.key)=\(mute ? 0 : $0.value)" }.joined(separator: " ")
         try? FileManager.default.createDirectory(
             at: volumeFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? (text + "\n").write(to: volumeFile, atomically: true, encoding: .utf8)
@@ -565,9 +597,12 @@ final class App: NSObject, NSApplicationDelegate {
     func attachVolumeListener() {
         if watchedOutput != 0 {
             AudioObjectRemovePropertyListenerBlock(watchedOutput, &macVolumeAddress, .main, volumeListener)
+            AudioObjectRemovePropertyListenerBlock(watchedOutput, &macMuteAddress, .main, muteListener)
         }
         watchedOutput = defaultOutput()
         AudioObjectAddPropertyListenerBlock(watchedOutput, &macVolumeAddress, .main, volumeListener)
+        AudioObjectAddPropertyListenerBlock(watchedOutput, &macMuteAddress, .main, muteListener)
+        if keysControlAll { writeVolumes() }  // 換了輸出裝置，靜音狀態可能跟著變
         lastMac = macVolume
         macVolumeChanged()
     }
@@ -704,6 +739,7 @@ final class App: NSObject, NSApplicationDelegate {
     // Quitting ends streaming too: sound goes back to the Mac's own output, like closing any audio app
     func applicationWillTerminate(_ note: Notification) {
         restoreAfterAlign()
+        writeVolumes(honorMute: false)  // 靜音中結束的話，下次開起來不能是 0
         writeSetting(wantFile, "Mac")
     }
 

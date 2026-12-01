@@ -190,7 +190,7 @@ if [[ $MODE == live* ]]; then  # 系統聲音：audiotee（process tap，--mute 
   launchctl asuser $(id -u $AS_USER) sudo -u $AS_USER $DIR/audiotee/.build/release/audiotee --stereo --sample-rate 44100 \
       --chunk-duration 0.02 --mute $EXCL 2> $LOGS/pair-$STAMP-tap.log |
     { $TOOL sleepuntil $(( T - TARGET_MS )) $CLOCK_OFFSET
-      exec $TOOL split --routes $RUN/routes --eq ${EQFILE:-$DIR/state/eq} --start-ms $T --clock-offset $CLOCK_OFFSET $OUTS 2> $LOGS/pair-$STAMP-split.log } &
+      exec $TOOL split --routes $RUN/routes --sound-file $RUN/last_sound --eq ${EQFILE:-$DIR/state/eq} --start-ms $T --clock-offset $CLOCK_OFFSET $OUTS 2> $LOGS/pair-$STAMP-split.log } &
   PIDS+=($!)
   if [[ $MODE == livemeasure ]]; then  # 用 afplay 播 chirp，量端到端延遲（播放呼叫 → 麥克風）與左右偏差
     REC=$LOGS/pair-$STAMP-mic.wav

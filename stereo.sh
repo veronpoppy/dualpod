@@ -156,6 +156,31 @@ slept_since() {
   [[ $t == <-> ]] && (( t > $1 ))
 }
 
+# 安靜多久就先斷開喇叭（分鐘）：使用者的 idle-min 檔，0＝不斷開；檔不在或格式不對用 5。播放中改了下一輪檢查就生效
+idle_limit_s() {
+  local v=$( [[ -n ${IDLE_FILE:-} ]] && read_user $IDLE_FILE | tr -d ' \n')
+  [[ $v == <0-240> ]] || v=5
+  print $(( v * 60 ))
+}
+# 這段播放最後一次有聲音的 Unix 秒數：split 寫在 run dir 的 last_sound，還沒聽到過就是起播時刻
+last_sound() {  # began_epoch
+  local rd=$(head -c 256 $RUNDIR_FILE 2>/dev/null) t=""
+  [[ $rd == /tmp/cliairplay-pair.* && -O $rd ]] && t=$(head -c 20 $rd/last_sound 2>/dev/null | tr -cd 0-9)
+  [[ $t == <-> ]] && (( t > $1 )) && print $t || print $1
+}
+# 喇叭已斷開：只開 tap（不靜音 Mac，聲音先從 Mac 出來）等聲音回來，聽到就回傳。stop_all 會一起收掉
+wait_for_sound() {
+  [[ -n ${TEST:-} ]] && return 0
+  local u=${AS_USER:-$(stat -f %Su /dev/console)}
+  launchctl asuser $(id -u $u) sudo -u $u $DIR/audiotee/.build/release/audiotee --stereo --sample-rate 44100 \
+      --chunk-duration 0.02 2>/dev/null | $TOOL listen 500 &
+  child=$!
+  wait $child
+  local rc=$?
+  pkill -9 -x audiotee 2>/dev/null
+  return $rc
+}
+
 supervise() {
   trap '' HUP
   say "supervisor pid $$ as $(whoami)"
@@ -191,12 +216,18 @@ supervise() {
         [[ $DEVICES != $snap ]] && reason=$(check $stamp $(( SECONDS - began )))
       fi
       [[ -n $reason ]] && break
+      lim=$(idle_limit_s)
+      if (( lim > 0 && EPOCHSECONDS - $(last_sound $began_at) > lim )); then
+        reason="idle: no sound for $(( lim / 60 )) min"; break
+      fi
     done
     [[ -z $reason ]] && reason="run_pair_exited: run_pair exited"
     # 被別的裝置接走：讓位，不搶回來（否則兩邊會互相搶到 DualPod 放棄）。App 看到 yield 會顯示「點這裡搶回來」
     local taken=""
-    [[ -z ${TEST:-} ]] && taken=$(taken_speakers $stamp)
-    [[ -n $taken ]] && say "yield: taken by another device: $taken" || say "restart: $reason"
+    [[ -z ${TEST:-} && $reason != idle:* ]] && taken=$(taken_speakers $stamp)
+    if [[ -n $taken ]]; then say "yield: taken by another device: $taken"
+    elif [[ $reason == idle:* ]]; then say "idle: sleeping, ${reason#idle: }"  # App 看到這行就顯示「待機中」
+    else say "restart: $reason"; fi
     kill -TERM $child 2>/dev/null
     for t in {1..30}; do kill -0 $child 2>/dev/null || break; sleep 0.1; done  # run_pair 卡住不收尾時不能永遠等
     kill -9 $child 2>/dev/null; wait $child 2>/dev/null; stop_all
@@ -206,6 +237,13 @@ supervise() {
     fi
     summarize $stamp ${reason%%:*} $began_at
     summarized=$stamp
+    if [[ $reason == idle:* ]]; then
+      # 斷開喇叭（燈會熄），等 Mac 再出聲就重新連線。不算重啟次數
+      until wait_for_sound; do sleep $POLL_S & wait $!; done
+      say "idle: waking, sound detected"
+      restarts=() ended=$(date +%s)
+      continue
+    fi
     ended=$(date +%s)
     if ! awake || slept_since $began_at; then restarts=(); continue; fi  # 睡眠造成的中斷不算，醒來從頭計算
     now=$(date +%s); restarts+=($now); recent=0
@@ -525,7 +563,7 @@ case ${1:-status} in
           if ! { [[ -z $cfg_changed ]] && running && LEFT=$left zsh $0 reroute ${=want} }; then
             running && zsh $0 off
             buf=$(read_user $dir/buffer-ms | tr -d ' \n')  # 範圍由 on 那邊的 <120-500> 驗證，不合就用預設
-            LEFT=$left LOCAL_ADJ_MS=$adj BUFFER_MS=$buf zsh $0 on ${=want}
+            IDLE_FILE=$dir/idle-min LEFT=$left LOCAL_ADJ_MS=$adj BUFFER_MS=$buf zsh $0 on ${=want}
           else vdone=""  # 播放中加入的那台也要收到存成 0 的音量
           fi
         fi

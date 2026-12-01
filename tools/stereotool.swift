@@ -8,6 +8,10 @@
 //                                           0（寫靜音，時間軸照走）、X（關掉 fd，之後不再寫）
 //   split --eq <檔>：五段等化器「80 250 1k 4k 12k Hz」各 -12…12 dB 的整數（例「3 0 0 1 2」；舊的三段「低 中 高」也收），約每 200 ms 看一次有沒有變，變了立刻套用；
 //                                           檔不在或格式不對就不處理（原音）。拆聲道前套用，所以每個輸出聽到的音色一樣、對時不受影響
+//   split --sound-file <檔>：輸入裡有聲音（任一樣本超過約 -60 dBFS）時，最多每秒一次把現在的 Unix 秒數寫進這個檔。
+//                                           背景服務拿它判斷安靜多久了，安靜太久就先斷開喇叭（HomePod 的燈才會熄）
+//   stereotool listen [<最少有聲 ms>]           讀 stdin 的 s16le 立體聲，最近 2 秒內有聲音的時間累積到這個長度（預設 500 ms）就以 0 結束；
+//                                           斷開喇叭後用它等聲音回來，通知音這種一下就停的聲音不會把喇叭叫醒
 //   stereotool glowart <out.jpg> <RRGGBB>…   寫 512x512 sRGB JPEG，1 到 3 個顏色等寬直條。HomePod 的 Sound Glow 從 Now Playing 封面取主色，
 //                                           這張圖就是拿來指定光暈顏色的
 //   --routes 檔內容是空白分隔的「路徑:聲道」，約每 100 ms 看一次有沒有變，變了就套用到已開啟的輸出（不認得的路徑略過）；
@@ -26,7 +30,7 @@ import UniformTypeIdentifiers
 
 func rawNs() -> Int64 { Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
 func err(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
-func usage() -> Never { err("用法: stereotool offset | now <offset> | sleepuntil <unix_ms> <offset> | glowart <out.jpg> <RRGGBB>… | split [--routes <檔>] [--start-ms <T>] [--clock-offset <ns>] <路徑:L|R|LR|0|X>…"); exit(2) }
+func usage() -> Never { err("用法: stereotool offset | now <offset> | sleepuntil <unix_ms> <offset> | glowart <out.jpg> <RRGGBB>… | listen [<ms>] | split [--routes <檔>] [--sound-file <檔>] [--start-ms <T>] [--clock-offset <ns>] <路徑:L|R|LR|0|X>…"); exit(2) }
 
 let args = CommandLine.arguments
 guard args.count >= 2 else { usage() }
@@ -53,8 +57,36 @@ case "glowart":
 case "split":
     split(Array(args.dropFirst(2)))
 
+case "listen":
+    guard args.count <= 3, let need = args.count == 3 ? Int(args[2]) : 500, need > 0 else { usage() }
+    listen(minMs: need)
+
 default:
     usage()
+}
+
+/// 約 -60 dBFS：低於這個當作沒聲音（數位靜音是 0，部分 App 暫停時會送極小的雜訊）
+let soundLevel: Int16 = 33
+
+func listen(minMs: Int) {
+    // 以 20 ms 為一格，只算最近 2 秒（牆鐘）內有聲音的格數；tap 沒聲音時不送資料，所以要看時間不能只看格數
+    let cell = 882 * 4  // 20 ms 的 s16le 立體聲
+    var loudAt: [Int64] = [], carry = [UInt8]()
+    var buf = [UInt8](repeating: 0, count: 65536)
+    let need = max(1, minMs / 20)
+    while true {
+        let n = buf.withUnsafeMutableBytes { read(0, $0.baseAddress!, $0.count) }
+        if n <= 0 { exit(1) }  // 上游結束：不是聽到聲音
+        carry.append(contentsOf: buf[0..<n])
+        let now = rawNs()
+        while carry.count >= cell {
+            let loud = carry.withUnsafeBytes { raw in raw.bindMemory(to: Int16.self).prefix(cell / 2).contains { $0 > soundLevel || $0 < -soundLevel } }
+            carry.removeFirst(cell)
+            if loud { loudAt.append(now) }
+        }
+        loudAt.removeAll { now - $0 > 2_000_000_000 }
+        if loudAt.count >= need { exit(0) }
+    }
 }
 
 func glowart(out: String, hex: [String]) {
@@ -79,12 +111,14 @@ func split(_ argv: [String]) {
     var specs = argv
     var routesFile: String?
     var eqFile: String?
+    var soundFile: String?
     var startMs: Int64?, clockOffset: Int64?
-    while let opt = specs.first, ["--routes", "--start-ms", "--clock-offset", "--eq"].contains(opt) {
+    while let opt = specs.first, ["--routes", "--start-ms", "--clock-offset", "--eq", "--sound-file"].contains(opt) {
         guard specs.count >= 2 else { usage() }
         switch opt {
         case "--routes": routesFile = specs[1]
         case "--eq": eqFile = specs[1]
+        case "--sound-file": soundFile = specs[1]
         case "--start-ms": guard let t = Int64(specs[1]) else { usage() }; startMs = t
         default: guard let o = Int64(specs[1]) else { usage() }; clockOffset = o
         }
@@ -261,6 +295,7 @@ func split(_ argv: [String]) {
     // lead：收到的輸入離它排定播出還有多久（T + 寫到的 frame / 44.1 kHz − 收到的時刻），每 10 秒記一次，拆解延遲用
     var leadMin = Double.infinity, leadMax = -Double.infinity, leadSum = 0.0, leadN = 0
     var buf = [UInt8](repeating: 0, count: 65536)
+    var soundAt: Int64 = -2_000_000_000  // 上次寫 sound-file 的時刻（raw ns）
     var pfd = pollfd(fd: 0, events: Int16(POLLIN), revents: 0)
     while true {
         _ = poll(&pfd, 1, 5)  // 每 5 ms 檢查一次
@@ -288,6 +323,14 @@ func split(_ argv: [String]) {
                 zeros.withUnsafeBufferPointer { emitAdvancing($0) }
             }
             // 起播或斷流後的第一批只留最新一塊：tap 先積了一些的話，舊樣本會把延遲永遠拉長那一段（maxAhead 只管 60 ms 以上）
+            if let file = soundFile, nowNs - soundAt >= 1_000_000_000 {
+                let loud = pending.withUnsafeBytes { raw in raw.bindMemory(to: Int16.self).prefix(frames * 2).contains { $0 > soundLevel || $0 < -soundLevel } }
+                if loud {
+                    soundAt = nowNs
+                    var now = timespec(); clock_gettime(CLOCK_REALTIME, &now)
+                    try? "\(now.tv_sec)\n".write(toFile: file, atomically: true, encoding: .utf8)
+                }
+            }
             let take = min(frames, max(0, due + (starved ? chunk : maxAhead) - written))
             starved = false
             droppedFrames += frames - take

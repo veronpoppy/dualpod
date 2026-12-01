@@ -8,6 +8,14 @@ let leftFile = wantFile.deletingLastPathComponent().appendingPathComponent("left
 let syncFile = wantFile.deletingLastPathComponent().appendingPathComponent("mac-sync-ms")
 let bufferFile = wantFile.deletingLastPathComponent().appendingPathComponent("buffer-ms")
 let glowFile = wantFile.deletingLastPathComponent().appendingPathComponent("glow")
+// 安靜幾分鐘就先斷開喇叭（燈會熄），有聲音再自動連回；0＝不斷開。規則同 stereo.sh 的 idle_limit_s：0–240 的整數，其他當 5
+let idleFile = wantFile.deletingLastPathComponent().appendingPathComponent("idle-min")
+let idleDefault = 5
+func readIdle() -> Int {
+    let v = readGlowFile(idleFile).filter { $0 != " " && $0 != "\n" }
+    guard !v.isEmpty, v.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(v), (0...240).contains(n) else { return idleDefault }
+    return n
+}
 // Equalizer, five bands (80 Hz, 250 Hz, 1 kHz, 4 kHz, 12 kHz) in dB, -12…12 each; the service checks it and the stream picks it up within a moment
 let eqFile = wantFile.deletingLastPathComponent().appendingPathComponent("eq")
 func parseEq(_ raw: String) -> [Int] {
@@ -201,6 +209,8 @@ final class SettingsModel: ObservableObject {
         selectEq("custom", apply: false)
     }
     @Published private(set) var glow = parseGlow(readGlowFile())
+    @Published private(set) var idleMinutes = readIdle()
+    func setIdle(_ m: Int) { if writeSetting(idleFile, String(m)) { idleMinutes = m } }
     /// Saves first and updates the UI only if that worked, so a failed write leaves the old state and picking again retries
     func setGlow(_ v: String) {
         if writeSetting(glowFile, v) { glow = v; if v.hasPrefix("custom:#") { lastCustom = v } }
@@ -210,6 +220,7 @@ final class SettingsModel: ObservableObject {
     /// 設定視窗每次出現都重讀，外部改了檔（例如手動編輯）才會反映出來
     func reloadBuffer() { appliedBuffer = readBuffer(); bufferChoice = bufferChoiceFor(appliedBuffer); customBuffer = appliedBuffer }
     func reloadGlow() {
+        idleMinutes = readIdle()
         glow = parseGlow(readGlowFile())
         if glow.hasPrefix("custom:#") { lastCustom = glow }
     }
@@ -496,6 +507,23 @@ struct GlowPane: View {
             } footer: {
                 Text(t("Needs HomePod software 27.2 and Sound Glow turned on in the Home app. Turning it off takes effect the next time playback starts.",
                        "需要 HomePod 軟體 27.2，並在「家庭」App 開啟聲波光暈。關閉要等下次開始播放才生效。"))
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Picker(t("Disconnect after", "安靜多久就斷開"), selection: Binding(get: { model.idleMinutes }, set: model.setIdle)) {
+                    Text(t("Never", "不斷開")).tag(0)
+                    ForEach([1, 5, 15, 30, 60], id: \.self) { m in
+                        Text(m == idleDefault ? t("\(m) min (default)", "\(m) 分鐘（預設）") : t("\(m) min", "\(m) 分鐘")).tag(m)
+                    }
+                    if ![0, 1, 5, 15, 30, 60].contains(model.idleMinutes) {
+                        Text(t("\(model.idleMinutes) min", "\(model.idleMinutes) 分鐘")).tag(model.idleMinutes)
+                    }
+                }
+            } header: {
+                Text(t("When Nothing Is Playing", "沒有聲音時"))
+            } footer: {
+                Text(t("While the Mac is silent the HomePods still get a stream, so their light stays on. After this long the speakers disconnect and the light goes out; they reconnect by themselves when sound starts. The first few seconds play on this Mac meanwhile.",
+                       "Mac 沒出聲時 DualPod 仍在送訊號，HomePod 的燈會一直亮。安靜超過這段時間就先斷開喇叭、燈會熄；一有聲音會自己連回來，連線那幾秒先從這台 Mac 出聲。"))
                     .foregroundStyle(.secondary)
             }
         }
