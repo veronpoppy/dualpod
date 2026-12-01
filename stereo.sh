@@ -205,6 +205,7 @@ supervise() {
     SPEAKERS=$SPEAKERS VOLFILE=$VOLFILE RUNDIR_FILE=$RUNDIR_FILE DEVICES=$DEVICES STAMP=$stamp DEBUG=3 zsh $RUN_PAIR live $LATENCY $TARGET >> $LOG 2>&1 &
     child=$!
     reason="" began=$SECONDS
+    glow_on=$(glow_colors) glow_new="" glow_at=0  # 這次起播套用的光暈顏色（空＝關）
     while ps -p $child >/dev/null 2>&1; do
       sleep $POLL_S & wait $!  # 前景 sleep 會讓停止的 trap 等到睡完才跑
       reread_devices
@@ -220,13 +221,22 @@ supervise() {
       if (( lim > 0 && EPOCHSECONDS - $(last_sound $began_at) > lim )); then
         reason="idle: no sound for $(( lim / 60 )) min"; break
       fi
+      # 光暈：HomePod 只在起播時取色，播放中換色或關掉都不會變，所以設定穩定 3 秒後重新連線一次。
+      # 關→開不用重連（glow_tick 播放中送 SENDMETA 就會亮），只把目前顏色記下來
+      g=$(glow_colors)
+      if [[ $g == $glow_on ]]; then glow_new=""
+      elif [[ -z $glow_on ]]; then glow_on=$g
+      elif [[ $g != $glow_new ]]; then glow_new=$g glow_at=$SECONDS
+      elif (( SECONDS - glow_at >= 3 )); then reason="glow: setting changed"; break
+      fi
     done
     [[ -z $reason ]] && reason="run_pair_exited: run_pair exited"
     # 被別的裝置接走：讓位，不搶回來（否則兩邊會互相搶到 DualPod 放棄）。App 看到 yield 會顯示「點這裡搶回來」
     local taken=""
-    [[ -z ${TEST:-} && $reason != idle:* ]] && taken=$(taken_speakers $stamp)
+    [[ -z ${TEST:-} && $reason != (idle|glow):* ]] && taken=$(taken_speakers $stamp)
     if [[ -n $taken ]]; then say "yield: taken by another device: $taken"
     elif [[ $reason == idle:* ]]; then say "idle: sleeping, ${reason#idle: }"  # App 看到這行就顯示「待機中」
+    elif [[ $reason == glow:* ]]; then say "glow: reconnecting to apply new color"  # 不用 restart: 開頭，選單才不會當成出錯
     else say "restart: $reason"; fi
     kill -TERM $child 2>/dev/null
     for t in {1..30}; do kill -0 $child 2>/dev/null || break; sleep 0.1; done  # run_pair 卡住不收尾時不能永遠等
@@ -244,6 +254,7 @@ supervise() {
       restarts=() ended=$(date +%s)
       continue
     fi
+    if [[ $reason == glow:* ]]; then ended=$(date +%s); sleep 1; continue; fi  # 使用者改設定，不算重啟次數
     ended=$(date +%s)
     if ! awake || slept_since $began_at; then restarts=(); continue; fi  # 睡眠造成的中斷不算，醒來從頭計算
     now=$(date +%s); restarts+=($now); recent=0
@@ -355,7 +366,7 @@ glow_open=""  # 已過起播保護的 run dir
 glow_made=""  # glow.jpg 目前是哪組顏色畫的
 # glow 檔（使用者可寫）：off | preset:<名稱> | custom:#RRGGBB[,#RRGGBB[,#RRGGBB]]。印出顏色清單；其他內容一律當關，內容絕不當路徑用
 glow_colors() {
-  local v=$(read_user $dir/glow | tr -d ' \n')
+  local v=$(read_user ${GLOW_FILE:-${dir:-}/glow} | tr -d ' \n')
   if [[ $v == preset:[a-z]## && -n ${GLOW_PRESETS[${v#preset:}]:-} ]]; then print -r -- $GLOW_PRESETS[${v#preset:}]
   elif [[ $v == custom:\#[0-9A-Fa-f](#c6)(,\#[0-9A-Fa-f](#c6))(#c0,2) ]]; then v=${(U)v#custom:}; print -r -- ${${(s:,:)v}#\#}
   fi
@@ -563,7 +574,7 @@ case ${1:-status} in
           if ! { [[ -z $cfg_changed ]] && running && LEFT=$left zsh $0 reroute ${=want} }; then
             running && zsh $0 off
             buf=$(read_user $dir/buffer-ms | tr -d ' \n')  # 範圍由 on 那邊的 <120-500> 驗證，不合就用預設
-            IDLE_FILE=$dir/idle-min LEFT=$left LOCAL_ADJ_MS=$adj BUFFER_MS=$buf zsh $0 on ${=want}
+            IDLE_FILE=$dir/idle-min GLOW_FILE=$dir/glow LEFT=$left LOCAL_ADJ_MS=$adj BUFFER_MS=$buf zsh $0 on ${=want}
           else vdone=""  # 播放中加入的那台也要收到存成 0 的音量
           fi
         fi
