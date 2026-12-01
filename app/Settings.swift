@@ -104,6 +104,24 @@ extension Color {
     }
 }
 
+/// 推薦配色：以第一個顏色為主，轉色相配出其他顏色。HomePod 看起來只取色相，所以靠色相拉開，不靠深淺
+func hueShift(_ hex: String, _ deg: Double) -> String {
+    let c = NSColor(Color(hex: hex)).usingColorSpace(.sRGB) ?? .white
+    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+    c.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+    var nh = (h + CGFloat(deg / 360)).truncatingRemainder(dividingBy: 1)
+    if nh < 0 { nh += 1 }
+    // 白、灰、黑轉色相不會變，給它足夠的彩度和亮度才看得出差別
+    return Color(nsColor: NSColor(hue: nh, saturation: max(s, 0.6), brightness: max(b, 0.6), alpha: 1)).hexString
+}
+let glowSuggestions: [(en: String, zh: String, degs: [Double])] = [
+    ("Similar", "相近色", [30, -30]),
+    ("Contrast", "互補色", [180]),
+    ("Split", "分裂互補", [150, 210]),
+    ("Triad", "三色平均", [120, 240]),
+]
+func suggestedColors(_ base: String, _ degs: [Double]) -> [String] { [base] + degs.map { hueShift(base, $0) } }
+
 final class SettingsModel: ObservableObject {
     // The service reads both files when it (re)starts the stream and restarts on change
     @Published var left = readSetting(leftFile)  // a speaker id; the service falls back to the first of the pair
@@ -233,9 +251,20 @@ final class SettingsModel: ObservableObject {
     func setGlowOn(_ on: Bool) {
         if on { setGlow(glowBeforeOff) } else if glowOn { glowBeforeOff = glow; setGlow("off") }
     }
-    var customGlow: Color {
-        get { Color(hex: String((lastCustom ?? "custom:#FFFFFF").dropFirst(8).prefix(6))) }
-        set { setGlow("custom:#" + newValue.hexString) }
+    /// 自訂的 1 到 3 個顏色（RRGGBB，不含 #）；還沒自訂過是空的
+    var customColors: [String] {
+        guard let c = lastCustom else { return [] }
+        return c.dropFirst(7).split(separator: ",").map { String($0.dropFirst()) }
+    }
+    func setCustomColors(_ hex: [String]) {
+        let list = Array(hex.prefix(3))
+        guard !list.isEmpty else { return }
+        setGlow("custom:" + list.map { "#" + $0 }.joined(separator: ","))
+    }
+    func setCustomColor(_ i: Int, _ hex: String) {
+        var list = customColors.isEmpty ? ["FFFFFF"] : customColors
+        if list.indices.contains(i) { list[i] = hex } else if list.count < 3 { list.append(hex) }
+        setCustomColors(list)
     }
     var onLangChange: () -> Void = {}
     var pair: [String] { playing.count == 2 ? playing : [] }
@@ -534,33 +563,131 @@ struct GlowPane: View {
     }
 
     private var glowChoices: some View {
-        HStack(alignment: .top, spacing: 14) {
-            ForEach(glowPresets, id: \.name) { p in
-                glowItem(label: t(p.en, p.zh), selected: model.glow == "preset:" + p.name) {
-                    HStack(spacing: 0) { ForEach(p.hex, id: \.self) { Color(hex: $0) } }
-                } action: { closeColorPanel(); model.setGlow("preset:" + p.name) }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                ForEach(glowPresets, id: \.name) { p in
+                    glowItem(label: t(p.en, p.zh), selected: model.glow == "preset:" + p.name) {
+                        HStack(spacing: 0) { ForEach(p.hex, id: \.self) { Color(hex: $0) } }
+                    } action: { closeColorPanel(); model.setGlow("preset:" + p.name) }
+                }
+                customItem
             }
-            customItem
+            .frame(maxWidth: .infinity)
+            if model.glow.hasPrefix("custom:#") { customEditor }
         }
-        .frame(maxWidth: .infinity)
         .padding(.vertical, 4)
     }
 
-    /// 第五顆色票。沒選時點一下開調色盤；選了再點一下也開調色盤，所以「點選」和「編輯」都在這顆上。
+    /// 第五顆色票：沒自訂過是彩虹＋加號，自訂過就顯示自己的 1 到 3 色。
     /// 不用 ColorPicker：它是固定的膠囊按鈕，放不進圓形色票。
     private var customItem: some View {
         let selected = model.glow.hasPrefix("custom:#")
+        let colors = model.customColors
         return glowItem(label: t("Custom", "自訂"), selected: selected) {
-            if model.lastCustom == nil {
+            if colors.isEmpty {
                 AngularGradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red], center: .center)
                     .overlay(Image(systemName: "plus").font(.system(size: 16, weight: .bold)).foregroundStyle(.white).shadow(radius: 2))
             } else {
-                model.customGlow
+                HStack(spacing: 0) { ForEach(Array(colors.enumerated()), id: \.offset) { Color(hex: $0.element) } }
             }
         } action: {
-            if let c = model.lastCustom, !selected { model.setGlow(c) } else { openColorPanel() }
+            if let c = model.lastCustom, !selected { model.setGlow(c) }
+            else if !selected { model.setCustomColors(["FFFFFF"]); openColorPanel(0) }
+            else { openColorPanel(0) }
         }
-        .help(selected ? t("Click to change the color", "點一下改顏色") : t("Pick your own color", "自己選顏色"))
+        .help(selected ? t("Click to change the first color", "點一下改第一個顏色") : t("Pick your own colors", "自己選顏色"))
+    }
+
+    /// 選了自訂才出現：逐色修改、加減顏色、套用推薦配色（套用後每色仍可再改）
+    private var customEditor: some View {
+        let colors = model.customColors
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text(t("Colors", "顏色")).frame(width: 64, alignment: .leading)
+                ForEach(Array(colors.enumerated()), id: \.offset) { i, hex in
+                    Color(hex: hex).frame(width: 30, height: 30).clipShape(Circle())
+                        .overlay(Circle().strokeBorder(editIndex == i && colorPanelOpen ? Color.accentColor : Color.primary.opacity(0.15),
+                                                       lineWidth: editIndex == i && colorPanelOpen ? 3 : 1))
+                        .overlay(alignment: .topTrailing) {
+                            if colors.count > 1 {
+                                Button { remove(i) } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.system(size: 13))
+                                        .symbolRenderingMode(.palette).foregroundStyle(.white, .gray)
+                                }
+                                .buttonStyle(.plain).offset(x: 5, y: -5)
+                                .help(t("Remove this color", "移除這個顏色"))
+                            }
+                        }
+                        .contentShape(Circle())
+                        .onTapGesture { openColorPanel(i) }
+                        .help(t("Click to change", "點一下改顏色"))
+                        .accessibilityLabel(t("Color \(i + 1)", "第 \(i + 1) 色"))
+                }
+                if colors.count < 3 {
+                    Button {
+                        let base = colors.first ?? "FFFFFF"
+                        model.setCustomColor(colors.count, hueShift(base, colors.count == 1 ? 30 : -30))
+                    } label: {
+                        Image(systemName: "plus").frame(width: 30, height: 30)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.3), style: StrokeStyle(lineWidth: 1, dash: [3])))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(t("Add a color (up to 3)", "加一個顏色（最多 3 個）"))
+                }
+            }
+            HStack(alignment: .top, spacing: 10) {
+                Text(t("Suggested", "推薦配色")).frame(width: 64, alignment: .leading).padding(.top, 4)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ForEach(glowSuggestions, id: \.zh) { g in
+                            let set = suggestedColors(colors.first ?? "FFFFFF", g.degs)
+                            Button { model.setCustomColors(set); syncPanel() } label: {
+                                VStack(spacing: 3) {
+                                    HStack(spacing: 0) { ForEach(Array(set.enumerated()), id: \.offset) { Color(hex: $0.element) } }
+                                        .frame(width: 56, height: 18).clipShape(Capsule())
+                                        .overlay(Capsule().strokeBorder(set == colors ? Color.accentColor : Color.primary.opacity(0.15), lineWidth: set == colors ? 2 : 1))
+                                    Text(t(g.en, g.zh)).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Text(t("Based on the first color. You can still change each color after.", "依第一個顏色配出其他色，套用後每色仍可再改。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    @State private var editIndex = 0
+    @State private var colorPanelOpen = false
+
+    private func remove(_ i: Int) {
+        var list = model.customColors
+        guard list.count > 1, list.indices.contains(i) else { return }
+        list.remove(at: i)
+        model.setCustomColors(list)
+        if editIndex >= list.count { editIndex = list.count - 1 }
+        syncPanel()
+    }
+
+    /// 換了配色後，開著的調色盤要跟著顯示目前在改的那一色
+    private func syncPanel() {
+        guard colorPanelOpen, NSColorPanel.shared.isVisible else { colorPanelOpen = false; return }
+        let colors = model.customColors
+        if editIndex >= colors.count { editIndex = max(0, colors.count - 1) }
+        if colors.indices.contains(editIndex) { setPanelColor(colors[editIndex]) }
+    }
+
+    /// 程式設定面板顏色時會觸發 action，先拔掉回呼避免寫回
+    private func setPanelColor(_ hex: String) {
+        let panel = NSColorPanel.shared
+        let cb = colorBridge.onChange
+        colorBridge.onChange = { _ in }
+        panel.color = NSColor(Color(hex: hex))
+        colorBridge.onChange = cb
     }
 
     private func closeColorPanel() {
@@ -568,21 +695,30 @@ struct GlowPane: View {
         panel.setTarget(nil)
         panel.setAction(nil)
         panel.orderOut(nil)
+        colorPanelOpen = false
     }
 
-    private func openColorPanel() {
+    private func openColorPanel(_ i: Int) {
         // 面板的回呼只在選了自訂時才寫檔，所以先選起來；寫入失敗就不開
         if !model.glow.hasPrefix("custom:#") {
-            model.setGlow("custom:#" + model.customGlow.hexString)
+            model.setCustomColors(model.customColors.isEmpty ? ["FFFFFF"] : model.customColors)
             guard model.glow.hasPrefix("custom:#") else { return }
         }
+        let colors = model.customColors
+        guard colors.indices.contains(i) else { return }
+        editIndex = i
         let panel = NSColorPanel.shared
         panel.showsAlpha = false
-        panel.color = NSColor(model.customGlow)
-        colorBridge.onChange = { if model.glow.hasPrefix("custom:#") { model.customGlow = Color(nsColor: $0) } }
+        panel.setTarget(nil)
+        setPanelColor(colors[i])
+        colorBridge.onChange = { c in
+            guard model.glow.hasPrefix("custom:#") else { return }
+            model.setCustomColor(editIndex, Color(nsColor: c).hexString)
+        }
         panel.setTarget(colorBridge)
         panel.setAction(#selector(ColorPanelBridge.changed(_:)))
         panel.orderFront(nil)
+        colorPanelOpen = true
     }
 
     private func glowItem<Swatch: View>(label: String, selected: Bool, @ViewBuilder swatch: () -> Swatch, action: @escaping () -> Void) -> some View {
