@@ -205,7 +205,7 @@ supervise() {
     SPEAKERS=$SPEAKERS VOLFILE=$VOLFILE RUNDIR_FILE=$RUNDIR_FILE DEVICES=$DEVICES STAMP=$stamp DEBUG=3 zsh $RUN_PAIR live $LATENCY $TARGET >> $LOG 2>&1 &
     child=$!
     reason="" began=$SECONDS
-    glow_on=$(glow_colors) glow_new="" glow_at=0  # 這次起播套用的光暈顏色（空＝關）
+    glow_on=$(glow_colors) glow_at=""  # 這次燈有沒有被點亮（非空＝亮過）；glow_at＝改成關的時刻
     while ps -p $child >/dev/null 2>&1; do
       sleep $POLL_S & wait $!  # 前景 sleep 會讓停止的 trap 等到睡完才跑
       reread_devices
@@ -221,13 +221,13 @@ supervise() {
       if (( lim > 0 && EPOCHSECONDS - $(last_sound $began_at) > lim )); then
         reason="idle: no sound for $(( lim / 60 )) min"; break
       fi
-      # 光暈：HomePod 只在起播時取色，播放中換色或關掉都不會變，所以設定穩定 3 秒後重新連線一次。
-      # 關→開不用重連（glow_tick 播放中送 SENDMETA 就會亮），只把目前顏色記下來
+      # 光暈：播放中換色 glow_tick 送新封面就會變（11-29 實測，要等幾秒）；關掉則沒有指令可送，
+      # 燈亮過又改成關、而且維持 3 秒，就重新連線一次（起播時不送 SENDMETA，燈就不亮）
       g=$(glow_colors)
-      if [[ $g == $glow_on ]]; then glow_new=""
-      elif [[ -z $glow_on ]]; then glow_on=$g
-      elif [[ $g != $glow_new ]]; then glow_new=$g glow_at=$SECONDS
-      elif (( SECONDS - glow_at >= 3 )); then reason="glow: setting changed"; break
+      if [[ -n $g ]]; then glow_on=$g glow_at=""
+      elif [[ -n $glow_on ]]; then
+        [[ -n $glow_at ]] || glow_at=$SECONDS
+        (( SECONDS - glow_at >= 3 )) && { reason="glow: turned off"; break; }
       fi
     done
     [[ -z $reason ]] && reason="run_pair_exited: run_pair exited"
@@ -236,7 +236,7 @@ supervise() {
     [[ -z ${TEST:-} && $reason != (idle|glow):* ]] && taken=$(taken_speakers $stamp)
     if [[ -n $taken ]]; then say "yield: taken by another device: $taken"
     elif [[ $reason == idle:* ]]; then say "idle: sleeping, ${reason#idle: }"  # App 看到這行就顯示「待機中」
-    elif [[ $reason == glow:* ]]; then say "glow: reconnecting to apply new color"  # 不用 restart: 開頭，選單才不會當成出錯
+    elif [[ $reason == glow:* ]]; then say "glow: reconnecting to turn the light off"  # 不用 restart: 開頭，選單才不會當成出錯
     else say "restart: $reason"; fi
     kill -TERM $child 2>/dev/null
     for t in {1..30}; do kill -0 $child 2>/dev/null || break; sleep 0.1; done  # run_pair 卡住不收尾時不能永遠等
